@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
+import SwiftUI
 import UIKit
 import ImageIO
 
 /// Static, bounded thumbnails of bundled photographs. Never creates a Metal view.
-@MainActor final class DriftArtwork {
+@MainActor final class DriftArtwork: ObservableObject {
     private let cache = NSCache<NSString, UIImage>()
     private var pending: [String: Task<UIImage?, Never>] = [:]
 
@@ -42,6 +43,34 @@ import ImageIO
         return UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).image { _ in
             UIImage(cgImage: cg).draw(in: CGRect(x: (side - size.width) / 2, y: (side - size.height) / 2,
                                                width: size.width, height: size.height))
+        }
+    }
+}
+
+struct DriftCover: View {
+    @EnvironmentObject private var artwork: DriftArtwork
+    let landscape: StudioLandscape
+    let size: CGFloat
+    @State private var loaded: (StudioLandscape, UIImage)?
+
+    var body: some View {
+        Group {
+            if let loaded, loaded.0 == landscape {
+                Image(uiImage: loaded.1).resizable().scaledToFill()
+            } else {
+                Image(systemName: "waveform")
+                    .foregroundStyle(DriftTheme.accent)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(DriftTheme.accent.opacity(0.08))
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.22))
+        .accessibilityHidden(true)
+        .task(id: landscape) {
+            let image = await artwork.cover(landscape, pixels: size > 60 ? 256 : 128)
+            guard !Task.isCancelled else { return }
+            loaded = image.map { (landscape, $0) }
         }
     }
 }

@@ -57,9 +57,15 @@ struct StudioLibrary {
     func prepare() throws {
         try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
     }
-    func load() throws -> [StudioScene] {
-        guard FileManager.default.fileExists(atPath: document.path) else { return [] }
-        let data = try Data(contentsOf: document)
+    func load() throws -> [StudioScene] { try loadScenes(from: document) }
+    var recovery: URL { root.appendingPathComponent("draft-recovery.json") }
+    func loadRecovery() throws -> [StudioScene] { try loadScenes(from: recovery) }
+    private func loadScenes(from url: URL) throws -> [StudioScene] {
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        guard (try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? Int.max) < 8_000_000 else {
+            throw StudioError.invalid("The scene library is too large.")
+        }
+        let data = try Data(contentsOf: url)
         guard data.count < 8_000_000 else { throw StudioError.invalid("The scene library is too large.") }
         let scenes = try JSONDecoder().decode([StudioScene].self, from: data)
         guard scenes.count <= 96, Set(scenes.map(\.id)).count == scenes.count else { throw StudioError.invalid("Invalid scene library.") }
@@ -76,6 +82,14 @@ struct StudioLibrary {
         guard scenes.count <= 96 else { throw StudioError.invalid("Your library holds up to 96 scenes.") }
         try scenes.forEach { try $0.validate() }; try prepare()
         try JSONEncoder().encode(scenes).write(to: document, options: .atomic)
+    }
+    func saveRecovery(_ scenes: [StudioScene]) throws {
+        guard scenes.count <= 96 else { throw StudioError.invalid("Save or discard a recovered draft to make room.") }
+        try scenes.forEach { try $0.validate() }
+        let data = try JSONEncoder().encode(scenes)
+        guard data.count < 8_000_000 else { throw StudioError.invalid("Save or discard a recovered draft to make room.") }
+        try prepare()
+        try data.write(to: recovery, options: .atomic)
     }
     func saveDraft(_ scene: StudioScene) throws {
         try scene.validate(); try prepare()

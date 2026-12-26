@@ -165,6 +165,7 @@ struct StudioScene: Codable, Identifiable, Equatable {
     var duration: Double = 300
     var repeats = true
     var master: Float = 0.35
+    var equalizer: DriftEqualizer?
     var seed: UInt64 = UInt64.random(in: 1...UInt64.max / 2)
     var layers: [StudioLayer] = []
     var visuals = StudioVisuals()

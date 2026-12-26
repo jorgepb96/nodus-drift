@@ -61,6 +61,7 @@ struct DriftPreset: Codable, Identifiable, Equatable {
     var selection: [String]
     var volumes: [String: Float]
     var master: Float
+    var equalizer: DriftEqualizer?
 }
 
 struct DriftConfiguration: Codable {
@@ -78,6 +79,9 @@ struct DriftConfiguration: Codable {
     var mixWithOtherAudio = false
     // Optional preserves decoding of configuration files from earlier builds.
     var meditationAppearance: MeditationAppearance?
+    var equalizer: DriftEqualizer?
+    var loadedPresetID: String?
+    var showLiveActivity: Bool?
 
     mutating func sanitize() {
         let known = Set(DriftCatalog.sounds.map(\.id))
@@ -129,11 +133,25 @@ struct DriftConfiguration: Codable {
     var selection: [String] { config.selection }
     var activeSounds: [DriftSound] { selection.compactMap(DriftCatalog.sound) }
     var summary: String { activeSounds.map(\.name).joined(separator: " · ") }
-    var playbackName: String {
-        let loaded = loadedPreset.map { value in config.presets.first { $0.id == value.id } ?? value }
-        return ([loaded].compactMap { $0 } + config.presets).first { preset in
+    var matchingPreset: DriftPreset? {
+        let candidates = config.presets + DriftPreset.starters
+        let loaded = loadedPreset.map { value in candidates.first { $0.id == value.id } ?? value }
+        if let loaded, loaded.selection == selection { return loaded }
+        return candidates.first { preset in
             preset.selection == selection && selection.allSatisfy { (preset.volumes[$0] ?? 0.25) == volume($0) }
-        }?.name ?? "Your soundscape"
+        }
+    }
+    var playbackName: String {
+        matchingPreset?.name ?? (activeSounds.count == 1 ? activeSounds[0].name : "Your soundscape")
+    }
+    var equalizer: DriftEqualizer { config.equalizer ?? .flat }
+    func setEqualizer(_ value: DriftEqualizer) {
+        config.equalizer = value
+        if audio.owner == .listen { audio.equalizer = value }
+        if let id = matchingPreset?.id, let index = config.presets.firstIndex(where: { $0.id == id }) {
+            config.presets[index].equalizer = value
+        }
+        persist()
     }
     var meditationAppearance: MeditationAppearance { config.meditationAppearance ?? (selection.isEmpty ? .nodi : .landscape) }
     var meditationScene: StudioScene { MeditationComposition.scene(sounds: activeSounds, volumes: config.volumes) }
@@ -167,7 +185,9 @@ struct DriftConfiguration: Codable {
             self.persist()
         }
         audio.didStop = { [weak self] in self?.setSleepTimer(minutes: nil) }
+        loadedPreset = (config.presets + DriftPreset.starters).first { $0.id == config.loadedPresetID }
         audio.master = config.master
+        audio.equalizer = equalizer
         audio.mixWithOtherAudio = config.mixWithOtherAudio
         audio.configure(sounds: activeSounds, volumes: config.volumes)
     }
@@ -188,8 +208,7 @@ struct DriftConfiguration: Codable {
         }
         persist(); feedback()
         // Selecting a sound starts the mix, as in the desktop experience.
-        audio.master = config.master
-        audio.play(sounds: activeSounds, volumes: config.volumes)
+        playMix()
     }
     func remove(_ id: String) {
         config.selection.removeAll { $0 == id }; audio.remove(id); persist(); feedback()
@@ -197,15 +216,21 @@ struct DriftConfiguration: Codable {
     }
     func togglePlayback() {
         if audio.listening { audio.pause() }
-        else if !selection.isEmpty { audio.master = config.master; audio.play(sounds: activeSounds, volumes: config.volumes) }
+        else { playMix() }
     }
+
+    func playMix(transition: Bool = false) {
+        audio.play(sounds: activeSounds, volumes: config.volumes, master: config.master,
+                   equalizer: equalizer, transition: transition)
+    }
+
     func clear() {
         if audio.owner == .listen { audio.clear(); setSleepTimer(minutes: nil) }
         config.selection = []; persist()
     }
     func setVolume(_ id: String, _ value: Float) {
         config.volumes[id] = DriftConfiguration.clamp(value, fallback: 0.25)
-        audio.setVolume(id, volume(id)); persist()
+        if audio.owner == .listen { audio.setVolume(id, volume(id)) }; persist()
     }
     func setMaster(_ value: Float) {
         config.master = DriftConfiguration.clamp(value, fallback: 0.35)
@@ -215,6 +240,7 @@ struct DriftConfiguration: Codable {
         if config.favorites.contains(id) { config.favorites.remove(id) } else { config.favorites.insert(id) }
         persist(); feedback()
     }
+    func setLiveActivity(_ enabled: Bool) { config.showLiveActivity = enabled; persist() }
     func setSort(_ sort: DriftSort) { config.sort = sort; persist() }
     func setPreference(_ key: WritableKeyPath<DriftConfiguration, Bool>, _ value: Bool) {
         config[keyPath: key] = value; persist()
@@ -229,19 +255,39 @@ struct DriftConfiguration: Codable {
         if let editing, let index = config.presets.firstIndex(where: { $0.id == editing }) {
             config.presets[index].name = cleanName; config.presets[index].icon = icon
         } else if !selection.isEmpty && config.presets.count < 48 {
-            config.presets.append(DriftPreset(name: cleanName, icon: icon, selection: selection, volumes: config.volumes, master: config.master))
+            let preset = DriftPreset(name: cleanName, icon: icon, selection: selection, volumes: config.volumes,
+                                    master: config.master, equalizer: equalizer)
+            config.presets.append(preset)
+            loadedPreset = preset
+            config.loadedPresetID = preset.id
         }
         persist()
     }
-    func deletePreset(_ id: String) { config.presets.removeAll { $0.id == id }; config.presetUsage[id] = nil; persist() }
-    func load(_ preset: DriftPreset) {
-        audio.pause(); setSleepTimer(minutes: nil)
+    func deletePreset(_ id: String) {
+        config.presets.removeAll { $0.id == id }
+        config.presetUsage[id] = nil
+        if loadedPreset?.id == id { loadedPreset = nil; config.loadedPresetID = nil }
+        persist()
+    }
+    func load(_ preset: DriftPreset, play: Bool = false) {
+        if !play { audio.pause(); setSleepTimer(minutes: nil) }
         loadedPreset = preset
+        config.loadedPresetID = preset.id
         config.selection = preset.selection
-        config.volumes.merge(preset.volumes) { _, new in new }
-        config.master = preset.master; audio.master = preset.master
+        for id in preset.selection { config.volumes[id] = preset.volumes[id] ?? 0.25 }
+        config.master = preset.master
+        config.equalizer = preset.equalizer
         config.presetUsage[preset.id] = min(1_000_000, (config.presetUsage[preset.id] ?? 0) + 1)
-        config.sanitize(); audio.configure(sounds: activeSounds, volumes: config.volumes); persist(); tab = 1; feedback()
+        config.sanitize()
+        if play { playMix(transition: true) }
+        else {
+            audio.master = config.master
+            audio.equalizer = equalizer
+            audio.configure(sounds: activeSounds, volumes: config.volumes)
+        }
+        persist()
+        tab = 1
+        feedback()
     }
     func sorted(_ sounds: [DriftSound]) -> [DriftSound] {
         sounds.sorted { a, b in

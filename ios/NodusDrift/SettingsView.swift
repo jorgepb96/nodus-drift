@@ -22,6 +22,10 @@ struct SettingsView: View {
                     preference("Keep meditation awake", detail: "Keep the display on in meditation mode", icon: "sun.min", key: \DriftConfiguration.keepAwake)
                     Divider().overlay(DriftTheme.line).padding(.horizontal, 20)
                     preference("Mix with other audio", detail: "Keep music from other apps playing", icon: "music.note", key: \DriftConfiguration.mixWithOtherAudio)
+                    Divider().overlay(DriftTheme.line).padding(.horizontal, 20)
+                    Toggle(isOn: Binding(get: { store.config.showLiveActivity != false }, set: store.setLiveActivity)) {
+                        Label("StandBy & Live Activity", systemImage: "display")
+                    }.tint(DriftTheme.accent).padding(20)
                 }.driftPanel()
                 Label("Nodi follows your iOS Reduce Motion setting. VoiceOver keeps meditation controls visible.", systemImage: "accessibility").font(.footnote).foregroundStyle(DriftTheme.muted)
                 NavigationLink { StudioModelsView(models: studio.generator.models, generator: studio.generator) } label: {
