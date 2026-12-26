@@ -67,9 +67,15 @@ struct DriftRootView: View {
     @ObservedObject var store: DriftStore
     @ObservedObject private var audio: DriftAudioEngine
     @ObservedObject private var studio: StudioStore
-    init(store: DriftStore, studio: StudioStore) {
-        self.store = store; audio = store.audio
-        self.studio = studio
+    private let playbackLibrary: DriftCarPlayLibrary
+    private let artwork: DriftArtwork
+
+    init(session: DriftSession) {
+        store = session.store
+        audio = session.store.audio
+        studio = session.studio
+        playbackLibrary = session.carPlay
+        artwork = session.artwork
     }
     var body: some View {
         TabView(selection: $store.tab) {
@@ -80,6 +86,8 @@ struct DriftRootView: View {
             NavigationStack { SettingsView(studio: studio) }.tag(3).tabItem { Label("Settings", systemImage: "gearshape") }
         }
         .environmentObject(store).environmentObject(audio).environmentObject(studio)
+        .environmentObject(playbackLibrary)
+        .environmentObject(artwork)
         .onOpenURL { url in
             do { try studio.importScene(from: url); store.tab = 4 }
             catch { store.notice = error.localizedDescription }
@@ -341,7 +349,7 @@ struct SoundsView: View {
     }
     private func starter(_ name: String, detail: String, icon: String, ids: [String], color: UInt32) -> some View {
         Button {
-            store.load(DriftPreset(name: name, icon: icon, selection: ids, volumes: [:], master: 0.35))
+            if let preset = DriftPreset.starters.first(where: { $0.selection == ids }) { store.load(preset) }
         } label: {
             VStack(alignment: .leading, spacing: 13) {
                 HStack { Image(systemName: icon).font(.system(size: 22, weight: .light)); Spacer(); Image(systemName: "arrow.up.right").font(.system(size: 12)) }
@@ -437,13 +445,14 @@ struct MiniPlayer: View {
         HStack(spacing: 8) {
             Button { store.tab = sceneOwned ? 4 : 1 } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: active ? "waveform" : "headphones").font(.system(size: 22, weight: .light)).foregroundStyle(DriftTheme.accent).frame(width: 38, height: 42)
+                    DriftCover(landscape: sceneOwned ? studio.playbackScene.visuals.landscape : store.meditationScene.visuals.landscape,
+                               size: compactLandscape ? 30 : 40)
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 5) {
-                            Text(sceneOwned ? studio.scene.name : "Your soundscape").font(.system(size: 14, weight: .medium)).lineLimit(1)
+                            Text(sceneOwned ? studio.playbackScene.name : store.playbackName).font(.system(size: 14, weight: .medium)).lineLimit(1)
                             if !sceneOwned { Text("\(store.selection.count)/6").font(.system(size: 10)).foregroundStyle(DriftTheme.muted) }
                         }
-                        Text(sceneOwned ? studio.scene.layers.map(\.name).joined(separator: " · ") : store.summary)
+                        Text(sceneOwned ? studio.playbackScene.layers.map(\.name).joined(separator: " · ") : store.summary)
                             .font(.system(size: 11)).foregroundStyle(DriftTheme.muted).lineLimit(1)
                     }
                     Spacer(minLength: 0)
@@ -517,6 +526,9 @@ struct MixView: View {
                             .disabled(store.config.presets.count >= 48).accessibilityIdentifier("save-mix")
                         Button { timer = true } label: { Label(timerLabel, systemImage: "moon.zzz").font(.subheadline).frame(maxWidth: .infinity).frame(height: 54).driftPanel() }.accessibilityIdentifier("sleep-timer")
                     }
+                    DisclosureGroup("Equalizer") {
+                        DriftEqualizerEditor(settings: Binding(get: { store.equalizer }, set: store.setEqualizer))
+                    }.padding(16).driftPanel()
                     if store.activeSounds.contains(where: { $0.kind == "binaural" }) {
                         Label("Binaural tones use two separate channels. Listen with stereo headphones.", systemImage: "headphones").font(.footnote).foregroundStyle(DriftTheme.muted)
                     }
@@ -548,6 +560,7 @@ struct MixView: View {
 }
 
 struct SavedView: View {
+    @EnvironmentObject private var playbackLibrary: DriftCarPlayLibrary
     @EnvironmentObject private var audio: DriftAudioEngine
     @EnvironmentObject private var store: DriftStore
     @State private var editing: DriftPreset?
@@ -566,6 +579,27 @@ struct SavedView: View {
         DriftTabScrollView(tab: 2) { _ in
             VStack(alignment: .leading, spacing: 24) {
                 DriftPageHeader(title: "Quiet, on repeat.", subtitle: "Your favorite moments, saved for later.")
+                if !playbackLibrary.recents.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Recently played").font(.system(size: 23, design: .serif))
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(alignment: .top, spacing: 14) {
+                                ForEach(playbackLibrary.recents) { entry in
+                                    Button {
+                                        do { try playbackLibrary.play(entry.id) }
+                                        catch { store.notice = error.localizedDescription }
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 7) {
+                                            DriftCover(landscape: entry.landscape, size: 96)
+                                            Text(entry.title).font(.caption).lineLimit(2)
+                                        }.frame(width: 96, alignment: .leading)
+                                    }.buttonStyle(.plain)
+                                    .accessibilityLabel("Replay \(entry.title)")
+                                }
+                            }
+                        }
+                    }
+                }
                 if store.config.presets.isEmpty {
                     DriftEmptyState(title: "Make a moment worth keeping", icon: "bookmark",
                                     description: "Create a mix and tap Save mix. Its sounds and volumes will be waiting here.",
@@ -594,6 +628,10 @@ struct SavedView: View {
                                 }.frame(maxWidth: .infinity, minHeight: 92, alignment: .leading).contentShape(Rectangle())
                             }.buttonStyle(.plain).accessibilityLabel("Load \(preset.name)")
                             Menu {
+                                Button("Play mix", systemImage: "play.fill") {
+                                    do { try playbackLibrary.play(DriftCarPlayEntry.mix(preset).id) }
+                                    catch { store.notice = error.localizedDescription }
+                                }
                                 Button("Edit name & icon", systemImage: "pencil") { editing = preset }
                                 Button("Delete mix", systemImage: "trash", role: .destructive) { store.deletePreset(preset.id) }
                             } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }.accessibilityLabel("Options for \(preset.name)")

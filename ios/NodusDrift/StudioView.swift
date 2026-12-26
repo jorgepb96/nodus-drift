@@ -5,6 +5,8 @@ import StableAudioMLX
 
 struct StudioView: View {
     @ObservedObject var studio: StudioStore
+    @EnvironmentObject private var playbackLibrary: DriftCarPlayLibrary
+    @State private var draftToDiscard: StudioScene?
     @State private var editing = false
     @State private var section = "Layers"
     @State private var catalog = false
@@ -52,6 +54,14 @@ struct StudioView: View {
         .fileExporter(isPresented: $exporting, document: archive, contentType: .driftScene, defaultFilename: "Nodus Drift scene") { result in
             if case .failure(let error) = result { studio.notice = error.localizedDescription }
         }
+        .confirmationDialog("Discard this recovered draft?", isPresented: Binding(
+            get: { draftToDiscard != nil }, set: { if !$0 { draftToDiscard = nil } }
+        ), titleVisibility: .visible) {
+            Button("Discard draft", role: .destructive) {
+                if let draftToDiscard { studio.removeRecoveredDraft(draftToDiscard) }
+                draftToDiscard = nil
+            }
+        }
         .alert("Soundscape Studio", isPresented: Binding(get: { studio.notice != nil }, set: { if !$0 { studio.notice = nil } })) {
             Button("Done", role: .cancel) { studio.notice = nil }
         } message: { Text(studio.notice ?? "") }
@@ -67,14 +77,29 @@ struct StudioView: View {
     private var library: some View {
         VStack(alignment: .leading, spacing: 22) {
             HStack(spacing: 12) {
-                Button { studio.create(); editing = true } label: { Label("Create manually", systemImage: "plus").font(.subheadline.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8).frame(maxWidth: .infinity, minHeight: 44) }
+                Button { editing = studio.create() } label: { Label("Create manually", systemImage: "plus").font(.subheadline.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8).frame(maxWidth: .infinity, minHeight: 44) }
                     .buttonStyle(.borderedProminent).foregroundStyle(DriftTheme.background).accessibilityIdentifier("studio-create-manual")
                 Button { direct = true } label: { Label("Create with AI", systemImage: "sparkles").font(.subheadline.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8).frame(maxWidth: .infinity, minHeight: 44) }
                     .buttonStyle(.bordered).accessibilityIdentifier("studio-create-ai")
             }
-            if !studio.scene.layers.isEmpty {
-                player
+            if !studio.playbackScene.layers.isEmpty { player(forDraft: false) }
+            if !studio.scene.layers.isEmpty || studio.canUndo || studio.canRedo {
                 Button("Continue editing", systemImage: "slider.horizontal.3") { editing = true }.accessibilityIdentifier("studio-continue")
+            }
+            let drafts = studio.recovery.filter { $0.id != studio.scene.id }
+            if !drafts.isEmpty {
+                Text("Recovered drafts").font(.system(size: 25, design: .serif))
+                ForEach(drafts) { draft in
+                    HStack {
+                        Button(draft.name, systemImage: "doc") {
+                            studio.restore(draft)
+                            editing = studio.scene.id == draft.id
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        Button { draftToDiscard = draft } label: {
+                            Image(systemName: "trash").frame(width: 44, height: 44)
+                        }.accessibilityLabel("Discard \(draft.name)")
+                    }.padding(12).driftPanel()
+                }
             }
             Text("Places to begin").font(.system(size: 25, design: .serif))
             ForEach(StudioScene.starters) { scene in sceneRow(scene, saved: false) }
@@ -88,7 +113,13 @@ struct StudioView: View {
     }
     private func sceneRow(_ scene: StudioScene, saved: Bool) -> some View {
         HStack(spacing: 14) {
-            Button { studio.load(scene); studio.play() } label: {
+            Button {
+                let starterID = StudioScene.starters.firstIndex(where: { $0.id == scene.id })
+                    .map { "starter-scene:\($0)" }
+                let id = saved ? "scene:\(scene.id.uuidString)" : (starterID ?? "scene:\(scene.id.uuidString)")
+                do { try playbackLibrary.play(id) }
+                catch { studio.notice = error.localizedDescription }
+            } label: {
                 Image(systemName: "play.fill").frame(width: 48, height: 48).background(DriftTheme.accent.opacity(0.12), in: Circle())
             }.accessibilityLabel("Listen to \(scene.name)")
             VStack(alignment: .leading, spacing: 5) {
@@ -96,41 +127,52 @@ struct StudioView: View {
                 Text("\(scene.layers.count) layers · \(Int(scene.duration / 60)) min · \(scene.visuals.landscape.title)").font(.caption).foregroundStyle(DriftTheme.muted)
             }.frame(maxWidth: .infinity, alignment: .leading)
             Menu {
-                Button("Edit scene", systemImage: "pencil") { studio.load(scene); editing = true }
+                Button("Edit scene", systemImage: "pencil") { editing = studio.load(scene) }
                 Button("Duplicate", systemImage: "plus.square.on.square") { studio.duplicate(scene); editing = true }
                 if saved { Button("Delete scene", systemImage: "trash", role: .destructive) { studio.delete(scene) } }
             } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }.accessibilityLabel("Actions for \(scene.name)")
         }.padding(16).driftPanel()
     }
-    private var player: some View {
-        VStack(spacing: 0) {
+    private func player(forDraft: Bool) -> some View {
+        let scene = forDraft ? studio.scene : studio.playbackScene
+        let playing = studio.playing && (!forDraft || studio.preview == nil)
+        let time = forDraft ? studio.editorTime : studio.time
+        return VStack(spacing: 0) {
             ZStack(alignment: .bottomLeading) {
-                StudioLandscapeView(scene: studio.scene, sceneTime: studio.time, playing: studio.playing, animateWhenPaused: true).frame(height: 220)
+                StudioLandscapeView(scene: scene, sceneTime: time, playing: playing, animateWhenPaused: true).frame(height: 220)
                 LinearGradient(colors: [.clear, .black.opacity(0.65)], startPoint: .top, endPoint: .bottom)
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(studio.scene.name).font(.system(size: 27, design: .serif))
-                    Text(studio.playing ? "Your landscape is unfolding" : "Ready when you are").font(.caption).foregroundStyle(DriftTheme.accent)
+                    Text(scene.name).font(.system(size: 27, design: .serif))
+                    Text(playing ? "Your landscape is unfolding" : "Ready when you are").font(.caption).foregroundStyle(DriftTheme.accent)
                 }.padding(22)
             }.frame(height: 220).clipped()
             VStack(spacing: 12) {
                 HStack(spacing: 20) {
-                    Button { studio.togglePlayback() } label: { Image(systemName: studio.playing ? "pause.fill" : "play.fill").frame(width: 48, height: 48).background(DriftTheme.accent.opacity(0.12), in: Circle()) }
-                        .accessibilityLabel(studio.playing ? "Pause scene" : "Play scene").accessibilityIdentifier("studio-play")
+                    Button { if forDraft { studio.toggleDraftPlayback() } else { studio.togglePlayback() } } label: { Image(systemName: playing ? "pause.fill" : "play.fill").frame(width: 48, height: 48).background(DriftTheme.accent.opacity(0.12), in: Circle()) }
+                        .accessibilityLabel(playing ? "Pause scene" : "Play scene").accessibilityIdentifier("studio-play")
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("\(Int(studio.time) / 60):\(String(format: "%02d", Int(studio.time) % 60)) / \(Int(studio.scene.duration) / 60):\(String(format: "%02d", Int(studio.scene.duration) % 60))").font(.caption.monospacedDigit())
-                        Text("\(studio.scene.layers.count) layers · on this device").font(.caption2).foregroundStyle(DriftTheme.muted)
+                        Text("\(Int(time) / 60):\(String(format: "%02d", Int(time) % 60)) / \(Int(scene.duration) / 60):\(String(format: "%02d", Int(scene.duration) % 60))").font(.caption.monospacedDigit())
+                        Text("\(scene.layers.count) layers · on this device").font(.caption2).foregroundStyle(DriftTheme.muted)
                     }
                     Spacer()
-                    Button { studio.immersive = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 48, height: 48) }.accessibilityLabel("Enter immersive landscape")
+                    Button { if forDraft { studio.selectDraftForPreview() }; studio.immersive = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 48, height: 48) }.accessibilityLabel("Enter immersive landscape")
                 }
-                Slider(value: Binding(get: { studio.time }, set: { studio.seek($0) }), in: 0...studio.scene.duration).accessibilityLabel("Scene playhead")
+                Slider(value: Binding(get: { time }, set: { if forDraft { studio.seekDraft($0) } else { studio.seek($0) } }), in: 0...scene.duration).accessibilityLabel("Scene playhead")
             }.padding(16)
         }.driftPanel().clipShape(RoundedRectangle(cornerRadius: 22))
     }
     private var editor: some View {
         VStack(alignment: .leading, spacing: 22) {
             TextField("Scene name", text: sceneBinding(\.name)).font(.title3).accessibilityIdentifier("studio-scene-name")
-            player
+            player(forDraft: true)
+            HStack {
+                Button { studio.undo() } label: {
+                    Label("Undo", systemImage: "arrow.uturn.backward")
+                }.disabled(!studio.canUndo).keyboardShortcut("z", modifiers: .command)
+                Button { studio.redo() } label: {
+                    Label("Redo", systemImage: "arrow.uturn.forward")
+                }.disabled(!studio.canRedo).keyboardShortcut("z", modifiers: [.command, .shift])
+            }.buttonStyle(.bordered)
             HStack {
                 Button("Save", systemImage: "bookmark") { studio.save() }.buttonStyle(.borderedProminent).foregroundStyle(DriftTheme.background).accessibilityIdentifier("studio-save")
                 Spacer()
@@ -166,7 +208,7 @@ struct StudioView: View {
                         Button { updateLayer(layer.id) { $0.muted.toggle() } } label: { Image(systemName: layer.muted ? "speaker.slash" : "speaker.wave.2").frame(width: 40, height: 40) }.accessibilityLabel(layer.muted ? "Unmute \(layer.name)" : "Mute \(layer.name)")
                         Button { selectedLayer = layer } label: { Image(systemName: "slider.horizontal.3").frame(width: 40, height: 40) }.accessibilityLabel("Edit \(layer.name)")
                     }
-                    Slider(value: Binding(get: { studio.scene.layers.first { $0.id == layer.id }?.volume ?? 0 }, set: { value in updateLayer(layer.id) { $0.volume = value } }), in: 0...1).accessibilityLabel("\(layer.name) volume")
+                    Slider(value: Binding(get: { studio.scene.layers.first { $0.id == layer.id }?.volume ?? 0 }, set: { value in updateLayer(layer.id, group: "volume-\(layer.id)") { $0.volume = value } }), in: 0...1).accessibilityLabel("\(layer.name) volume")
                     if layer.randomEvents || !layer.keyframes.isEmpty || layer.recording != nil || layer.requestedPrompt != nil {
                         Text([layer.randomEvents ? "Natural random events" : nil, !layer.keyframes.isEmpty ? "Evolving over time" : nil, layer.recording != nil ? "Generated locally" : nil, layer.requestedPrompt != nil ? "New recording suggested" : nil].compactMap { $0 }.joined(separator: " · "))
                             .font(.caption2).foregroundStyle(DriftTheme.muted)
@@ -178,6 +220,12 @@ struct StudioView: View {
                 Text("Overall volume").font(.subheadline)
                 Slider(value: sceneBinding(\.master), in: 0...1).accessibilityLabel("Scene master volume")
             }.padding(.top, 8)
+            DisclosureGroup("Equalizer") {
+                DriftEqualizerEditor(settings: Binding(get: { studio.scene.equalizer ?? .flat }, set: {
+                    studio.scene.equalizer = $0
+                    studio.changed(group: "equalizer")
+                }))
+            }
         }
     }
     private var timeline: some View {
@@ -235,13 +283,13 @@ struct StudioView: View {
         VStack(alignment: .leading, spacing: 5) { Text(name).font(.subheadline); Slider(value: visualBinding(key), in: 0...1).accessibilityLabel(name) }
     }
     private func sceneBinding<T>(_ key: WritableKeyPath<StudioScene, T>) -> Binding<T> {
-        Binding(get: { studio.scene[keyPath: key] }, set: { studio.scene[keyPath: key] = $0; studio.changed() })
+        Binding(get: { studio.scene[keyPath: key] }, set: { studio.scene[keyPath: key] = $0; studio.changed(group: String(describing: key)) })
     }
     private func visualBinding<T>(_ key: WritableKeyPath<StudioVisuals, T>) -> Binding<T> {
-        Binding(get: { studio.scene.visuals[keyPath: key] }, set: { studio.scene.visuals[keyPath: key] = $0; studio.changed() })
+        Binding(get: { studio.scene.visuals[keyPath: key] }, set: { studio.scene.visuals[keyPath: key] = $0; studio.changed(group: String(describing: key)) })
     }
-    private func updateLayer(_ id: UUID, _ change: (inout StudioLayer) -> Void) {
-        guard let index = studio.scene.layers.firstIndex(where: { $0.id == id }) else { return }; change(&studio.scene.layers[index]); studio.changed()
+    private func updateLayer(_ id: UUID, group: String? = nil, _ change: (inout StudioLayer) -> Void) {
+        guard let index = studio.scene.layers.firstIndex(where: { $0.id == id }) else { return }; change(&studio.scene.layers[index]); studio.changed(group: group)
     }
     private func prepareArchive(share: Bool) {
         do {

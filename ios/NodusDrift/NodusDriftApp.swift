@@ -2,6 +2,11 @@
 import SwiftUI
 
 final class DriftAppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        DriftSession.shared.connectSystemPlayback()
+        return true
+    }
+
     func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
         window?.traitCollection.userInterfaceIdiom == .pad ? .all : .allButUpsideDown
     }
@@ -33,16 +38,17 @@ final class DriftAppDelegate: NSObject, UIApplicationDelegate {
                 } else if let preview = landscapePreview {
                     StudioLandscapeQAView(landscape: preview)
                 } else {
-                    DriftRootView(store: store, studio: DriftSession.shared.studio)
+                    DriftRootView(session: .shared)
                 }
                 #else
-                DriftRootView(store: store, studio: DriftSession.shared.studio)
+                DriftRootView(session: .shared)
                 #endif
             }
                 .preferredColorScheme(.dark)
                 .tint(DriftTheme.accent)
                 .onChange(of: scenePhase) { _, phase in
                     store.updateCountdown()
+                    if phase == .active { DriftSession.shared.publishPlayback() }
                     UIApplication.shared.isIdleTimerDisabled = phase == .active && store.immersive && store.config.keepAwake
                 }
         }

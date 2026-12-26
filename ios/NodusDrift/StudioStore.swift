@@ -5,6 +5,20 @@ import StableAudioMLX
 
 @MainActor final class StudioStore: ObservableObject {
     @Published var scene: StudioScene
+    @Published private(set) var preview: StudioScene?
+    private(set) var previewEntryID: String?
+    @Published private(set) var recovery: [StudioScene] = []
+    var playbackScene: StudioScene { preview ?? scene }
+    var editorTime: Double { preview == nil ? time : draftTime }
+    private var draftTime: Double = 0
+    private var lastEdit: StudioScene?
+    private var undoStack: [StudioScene] = []
+    private var redoStack: [StudioScene] = []
+    private var lastEditGroup: String?
+    private var lastEditTime: TimeInterval = 0
+    private var canCleanRecordings = true
+    var canUndo: Bool { !undoStack.isEmpty && !generating && !director.busy }
+    var canRedo: Bool { !redoStack.isEmpty && !generating && !director.busy }
     @Published private(set) var saved: [StudioScene] = []
     @Published private(set) var time: Double = 0
     @Published private(set) var playing = false
@@ -35,8 +49,13 @@ import StableAudioMLX
         }
         #endif
         scene = StudioScene.starters[0]
-        do { saved = try library.load(); if let draft = try library.loadDraft() { scene = draft } }
-        catch { notice = "Your previous scene could not be opened: \(error.localizedDescription)" }
+        do { saved = try library.load() }
+        catch { canCleanRecordings = false; notice = error.localizedDescription }
+        do { recovery = try library.loadRecovery() }
+        catch { canCleanRecordings = false; notice = error.localizedDescription }
+        do { if let draft = try library.loadDraft() { scene = draft } }
+        catch { canCleanRecordings = false; notice = error.localizedDescription }
+        lastEdit = scene
         playbackObservation = audio.$playing.dropFirst().sink { [weak self] active in
             guard let self else { return }
             if active && self.audio.owner == .studio { self.beginClock() }
@@ -63,37 +82,130 @@ import StableAudioMLX
     }
     deinit { clock?.invalidate(); observers.forEach(NotificationCenter.default.removeObserver); generationTask?.cancel(); draftSave?.cancel() }
 
-    func changed() {
+    func changed(group: String? = nil) {
+        guard let lastEdit, scene != lastEdit else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if group == nil || group != lastEditGroup || now - lastEditTime > 0.6 {
+            undoStack.append(lastEdit)
+            if undoStack.count > 40 { undoStack.removeFirst() }
+        }
+        lastEditGroup = group
+        lastEditTime = now
+        redoStack.removeAll()
+        commitEdit()
+    }
+
+    func undo() {
+        guard canUndo, let value = undoStack.popLast() else { return }
+        redoStack.append(scene)
+        scene = value
+        lastEditGroup = nil
+        commitEdit()
+    }
+
+    func redo() {
+        guard canRedo, let value = redoStack.popLast() else { return }
+        undoStack.append(scene)
+        scene = value
+        lastEditGroup = nil
+        commitEdit()
+    }
+
+    private func commitEdit() {
         scene.updated = Date()
+        lastEdit = scene
         draftSave?.cancel()
         draftSave = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(400))
-            guard let self, !Task.isCancelled else { return }
-            // A name can briefly be empty while the user is editing it.
-            guard (try? self.scene.validate()) != nil else { return }
-            do {
-                try self.library.saveDraft(self.scene)
-                if !self.generating { self.library.removeUnusedRecordings(scenes: self.saved, draft: self.scene) }
-            } catch { self.notice = error.localizedDescription }
+            guard !Task.isCancelled else { return }
+            self?.flushDraft()
         }
-        if playing { synchronize() }
+        if preview == nil {
+            if time >= scene.duration { seek(0) }
+            else if playing { synchronize() }
+        } else { draftTime = min(draftTime, scene.duration) }
     }
+
+    private var persistableDraft: StudioScene {
+        var draft = scene
+        let name = String(scene.name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        draft.name = name.isEmpty ? "Untitled landscape" : name
+        return draft
+    }
+
     func flushDraft() {
         draftSave?.cancel()
-        guard (try? scene.validate()) != nil else { return }
-        do { try library.saveDraft(scene) } catch { notice = error.localizedDescription }
+        do {
+            try library.saveDraft(persistableDraft)
+            cleanRecordings()
+        } catch { notice = error.localizedDescription }
     }
-    func load(_ value: StudioScene) {
-        cancelGeneration(); pause(); scene = value; time = 0; changed()
+
+    private func cleanRecordings() {
+        guard canCleanRecordings, !generating else { return }
+        let additional = recovery + undoStack + redoStack + [preview].compactMap { $0 }
+        library.removeUnusedRecordings(scenes: saved + additional, draft: scene)
     }
-    func create() { load(StudioScene()) }
+
+    @discardableResult
+    func load(_ value: StudioScene) -> Bool {
+        guard scene != value else { return true }
+        do {
+            let previous = persistableDraft
+            var drafts = recovery
+            if !previous.layers.isEmpty || !undoStack.isEmpty {
+                let original = saved.first { $0.id == previous.id } ?? StudioScene.starters.first { $0.id == previous.id }
+                if previous != original {
+                    if previous.id == value.id {
+                        var copy = previous.duplicated()
+                        copy.name = previous.name
+                        drafts.insert(copy, at: 0)
+                    } else {
+                        drafts.removeAll { $0.id == previous.id }
+                        drafts.insert(previous, at: 0)
+                    }
+                }
+            }
+            if drafts != recovery { try library.saveRecovery(drafts); recovery = drafts }
+            try library.saveDraft(value)
+            draftSave?.cancel()
+            cancelGeneration()
+            if preview == nil { pause(); time = 0 }
+            draftTime = 0
+            scene = value
+            lastEdit = value
+            lastEditGroup = nil
+            undoStack.removeAll()
+            redoStack.removeAll()
+            cleanRecordings()
+            return true
+        } catch {
+            notice = error.localizedDescription
+            return false
+        }
+    }
+
+    func removeRecoveredDraft(_ value: StudioScene) {
+        do {
+            let drafts = recovery.filter { $0.id != value.id }
+            try library.saveRecovery(drafts)
+            recovery = drafts
+            cleanRecordings()
+        } catch { notice = error.localizedDescription }
+    }
+
+    func restore(_ value: StudioScene) {
+        if load(value) { removeRecoveredDraft(value) }
+    }
+
+    @discardableResult func create() -> Bool { load(StudioScene()) }
     func save() {
         do {
             try scene.validate()
             var list = saved
             if let index = list.firstIndex(where: { $0.id == scene.id }) { list[index] = scene }
             else { list.insert(scene, at: 0) }
-            try library.save(list); saved = list; changed(); notice = "Scene saved on this device."
+            try library.save(list); saved = list; flushDraft(); notice = "Scene saved on this device."
         } catch { notice = error.localizedDescription }
     }
     func duplicate(_ value: StudioScene) {
@@ -104,7 +216,7 @@ import StableAudioMLX
     func delete(_ value: StudioScene) {
         do {
             let list = saved.filter { $0.id != value.id }; try library.save(list); saved = list
-            library.removeUnusedRecordings(scenes: saved, draft: scene)
+            cleanRecordings()
         } catch { notice = error.localizedDescription }
     }
     func archive() throws -> StudioArchive { try library.export(scene) }
@@ -128,23 +240,62 @@ import StableAudioMLX
     }
     func removeLayer(_ id: UUID) { scene.layers.removeAll { $0.id == id }; changed() }
     func togglePlayback() { playing ? pause() : play() }
-    func play() {
-        guard !scene.layers.isEmpty else { notice = "Add a sound to start your scene."; return }
+
+    func toggleDraftPlayback() {
+        guard preview != nil else { togglePlayback(); return }
+        guard scene.layers.contains(where: { !$0.muted }) else {
+            notice = "Add or unmute a sound to start your scene."
+            return
+        }
+        freezeClock()
+        previewEntryID = nil
+        preview = nil
+        time = draftTime
+        play(transition: true)
+    }
+
+    func selectDraftForPreview() {
+        guard preview != nil else { return }
+        pause()
+        previewEntryID = nil
+        preview = nil
+        time = draftTime
+    }
+
+    func audition(_ value: StudioScene, entryID: String? = nil) {
+        if preview == nil { draftTime = time }
+        freezeClock()
+        previewEntryID = entryID
+        preview = value
+        time = 0
+        play(transition: true)
+    }
+
+    func play(transition: Bool = false) {
+        let scene = playbackScene
+        guard scene.layers.contains(where: { !$0.muted }) else { notice = "Add or unmute a sound to start your scene."; return }
         do { try scene.validate() } catch { notice = error.localizedDescription; return }
         if time >= scene.duration { time = 0 }
-        for layer in scene.layers where audio.errors[layer.id.uuidString] != nil { audio.retry(layer.id.uuidString) }
         let mix = evaluatedMix()
-        // Start with all non-muted sources if the first frame is an intentional fade-in.
         let sounds = mix.sounds.isEmpty ? scene.layers.filter { !$0.muted }.compactMap(sourceSound) : mix.sounds
-        audio.master = scene.master
-        audio.play(sounds: sounds, volumes: mix.volumes, owner: .studio, positions: mix.positions)
+        audio.play(sounds: sounds, volumes: mix.volumes, owner: .studio, positions: mix.positions,
+                   master: scene.master, equalizer: scene.equalizer ?? .flat, transition: transition)
+        if audio.playing && audio.owner == .studio { beginClock() }
     }
+
     func pause() { if audio.owner == .studio { audio.pause() }; freezeClock() }
+
+    func seekDraft(_ value: Double) {
+        selectDraftForPreview()
+        seek(value)
+    }
+
     func seek(_ value: Double) {
+        guard value.isFinite else { return }
         let wasPlaying = playing
         if wasPlaying { audio.pause(immediate: true) }
-        time = min(scene.duration, max(0, value)); previousCycle = 0
-        if wasPlaying { play() }
+        time = min(playbackScene.duration, max(0, value)); previousCycle = 0
+        if wasPlaying && time < playbackScene.duration { play() }
     }
     func setDuration(_ duration: Double) {
         let old = scene.duration; scene.duration = min(3600, max(10, duration))
@@ -153,7 +304,7 @@ import StableAudioMLX
             scene.layers[index].start = min(scene.layers[index].start, scene.layers[index].end - 0.5)
             scene.layers[index].keyframes.removeAll { $0.time > scene.duration }
         }
-        if time > scene.duration { seek(0) }; changed()
+        changed()
     }
     private func beginClock() {
         guard !playing else { return }
@@ -163,11 +314,16 @@ import StableAudioMLX
         RunLoop.main.add(timer, forMode: .common); clock = timer
     }
     private func freezeClock() {
-        if let anchor, playing { time = min(scene.duration, (anchorTime + ProcessInfo.processInfo.systemUptime - anchor).truncatingRemainder(dividingBy: scene.duration)) }
+        if let anchor, playing {
+            let scene = playbackScene
+            let elapsed = anchorTime + ProcessInfo.processInfo.systemUptime - anchor
+            time = scene.repeats ? elapsed.truncatingRemainder(dividingBy: scene.duration) : min(elapsed, scene.duration)
+        }
         playing = false; anchor = nil; clock?.invalidate(); clock = nil
     }
     private func tick() {
         guard let anchor, playing, audio.owner == .studio else { freezeClock(); return }
+        let scene = playbackScene
         let elapsed = anchorTime + ProcessInfo.processInfo.systemUptime - anchor
         if elapsed >= scene.duration && !scene.repeats { pause(); time = scene.duration; return }
         let cycle = Int(elapsed / scene.duration)
@@ -175,13 +331,14 @@ import StableAudioMLX
         time = elapsed.truncatingRemainder(dividingBy: scene.duration); synchronize()
     }
     private func synchronize() {
-        let mix = evaluatedMix(); if audio.master != scene.master { audio.master = scene.master }
+        let mix = evaluatedMix(); if audio.master != playbackScene.master { audio.master = playbackScene.master }
+        audio.equalizer = playbackScene.equalizer ?? .flat
         audio.synchronizeStudio(sounds: mix.sounds, volumes: mix.volumes, positions: mix.positions)
     }
     private func evaluatedMix() -> (sounds: [DriftSound], volumes: [String: Float], positions: [String: StudioPosition]) {
         var sounds: [DriftSound] = [], volumes: [String: Float] = [:], positions: [String: StudioPosition] = [:]
-        for (index, layer) in scene.layers.enumerated() {
-            let state = layer.evaluated(at: time, seed: scene.seed &+ UInt64(index * 7919))
+        for (index, layer) in playbackScene.layers.enumerated() {
+            let state = layer.evaluated(at: time, seed: playbackScene.seed &+ UInt64(index * 7919))
             let id = layer.id.uuidString
             // Bed layers stay attached during fades; random events start a fresh recording.
             if !layer.muted && time >= layer.start && time < layer.end && (!layer.randomEvents || state.gain > 0.0001), let sound = sourceSound(layer) { sounds.append(sound) }
@@ -191,6 +348,7 @@ import StableAudioMLX
         return (sounds, volumes, positions)
     }
     private func sourceSound(_ layer: StudioLayer) -> DriftSound? {
+        let scene = playbackScene
         if let id = layer.catalogID, var sound = DriftCatalog.sound(id) {
             sound.id = layer.id.uuidString
             if layer.randomEvents && sound.kind == "file" {
@@ -299,8 +457,13 @@ import StableAudioMLX
     func direct(_ instruction: String, modifying: Bool) async {
         guard !generating else { return }
         do {
-            let result = try await director.create(instruction: instruction, current: modifying ? scene : nil)
-            load(result)
+            let original = scene
+            let result = try await director.create(instruction: instruction, current: modifying ? original : nil)
+            guard scene == original else { throw StudioError.invalid("The draft changed. Try the instruction again.") }
+            if modifying {
+                scene = result
+                changed()
+            } else if !load(result) { return }
             generateSceneAudio(onlyRequests: true, automatic: true)
         } catch { notice = error.localizedDescription }
     }

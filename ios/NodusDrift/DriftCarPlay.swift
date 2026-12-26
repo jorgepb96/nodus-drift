@@ -12,9 +12,9 @@ import Combine
         browser.connect(interfaceController)
     }
 
-    func templateApplicationScene(_ templateApplicationScene: CPTemplateApplicationScene,
-                                  didDisconnect interfaceController: CPInterfaceController) {
-        browser?.disconnect(); browser = nil
+    func sceneDidDisconnect(_ scene: UIScene) {
+        browser?.disconnect()
+        browser = nil
     }
 }
 

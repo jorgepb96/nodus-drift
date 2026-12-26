@@ -94,7 +94,10 @@ final class DriftDSP {
     var didStartVoice: ((String) -> Void)?
     var didStop: (() -> Void)?
     var didRequestStudioPlayback: (() -> Void)?
-    var master: Float = 0.35 { didSet { fadeMaster(to: master) } }
+    var master: Float = 0.35 { didSet { if master != oldValue && outgoing == nil { fadeMaster(to: master) } } }
+    var equalizer = DriftEqualizer.flat {
+        didSet { if equalizer != oldValue { applyEqualizer() } }
+    }
     var mixWithOtherAudio = false
     var sleepDeadline: Date? { didSet { scheduleSleep() } }
     enum Owner { case listen, studio }
@@ -108,6 +111,14 @@ final class DriftDSP {
     private var spatialPositions: [String: StudioPosition] = [:]
     private var finished = Set<String>()
     private var engine = AVAudioEngine()
+    private var eq = AVAudioUnitEQ(numberOfBands: 3)
+    private struct OutgoingPlayback {
+        let engine: AVAudioEngine
+        let loops: [String: DriftFileLoop]
+        let bytes: Int
+    }
+    private var outgoing: OutgoingPlayback?
+    private var outgoingFade: Task<Void, Never>?
     private var limiter = DriftAudioEngine.makeLimiter()
     private var graphNeedsRebuild = false
     private static func makeLimiter() -> AVAudioUnitEffect {
@@ -144,19 +155,85 @@ final class DriftDSP {
         environment.distanceAttenuationParameters.referenceDistance = 2
         environment.distanceAttenuationParameters.maximumDistance = 30
         environment.distanceAttenuationParameters.rolloffFactor = 0.5
+        engine.attach(eq)
+        let types: [AVAudioUnitEQFilterType] = [.lowShelf, .parametric, .highShelf]
+        for (index, band) in eq.bands.enumerated() {
+            band.filterType = types[index]
+            band.frequency = [180, 1100, 4500][index]
+            band.bandwidth = 1.2
+        }
+        applyEqualizer()
         engine.attach(limiter)
-        engine.connect(engine.mainMixerNode, to: limiter, format: nil)
+        engine.connect(engine.mainMixerNode, to: eq, format: nil)
+        engine.connect(eq, to: limiter, format: nil)
         engine.connect(limiter, to: engine.outputNode, format: nil)
         engine.mainMixerNode.outputVolume = 0
     }
+    private func applyEqualizer() {
+        for (band, gain) in zip(eq.bands, equalizer.gains) {
+            band.gain = gain
+            band.bypass = gain == 0
+        }
+    }
+
+    private func stopOutgoing() {
+        outgoingFade?.cancel()
+        outgoingFade = nil
+        outgoing?.engine.stop()
+        outgoing = nil
+    }
+
+    private func retainOutgoingGraph() {
+        guard playing, engine.isRunning, !nodes.isEmpty else { return }
+        stopOutgoing()
+        fade?.cancel()
+        voiceFades.values.forEach { $0.cancel() }
+        voiceFades.removeAll()
+        outgoing = OutgoingPlayback(engine: engine, loops: fileLoops, bytes: decodedBytes)
+        nodes.removeAll()
+        mixers.removeAll()
+        buffers.removeAll()
+        fileLoops.removeAll()
+        completedFileCycles.removeAll()
+        retiring.removeAll()
+        finished.removeAll()
+        createGraph()
+    }
+
+    private func fadeBetweenGraphs() {
+        guard let outgoing, outgoingFade == nil else { return }
+        let previous = outgoing.engine.mainMixerNode
+        let next = engine.mainMixerNode
+        let start = previous.outputVolume
+        outgoingFade = Task { [weak self] in
+            for step in 1...24 {
+                guard let self, !Task.isCancelled else { return }
+                let progress = Float(step) / 24
+                previous.outputVolume = start * (1 - progress)
+                next.outputVolume = self.master * progress
+                try? await Task.sleep(for: .milliseconds(15))
+            }
+            guard !Task.isCancelled else { return }
+            self?.stopOutgoing()
+        }
+    }
+
+    private func createGraph() {
+        engine = AVAudioEngine()
+        environment = AVAudioEnvironmentNode()
+        limiter = Self.makeLimiter()
+        eq = AVAudioUnitEQ(numberOfBands: 3)
+        configureGraph()
+        graphNeedsRebuild = false
+    }
+
     private func rebuildGraph() {
         // A stopped stereo graph can retain uninitialized converter/bus state when
         // handed to the spatial environment on iOS 27. Rebuild only at transport
         // boundaries, after the old voices are detached, never in a render callback.
         engine.stop()
         for id in Array(nodes.keys) { detach(id) }
-        engine = AVAudioEngine(); environment = AVAudioEnvironmentNode(); limiter = Self.makeLimiter()
-        configureGraph(); graphNeedsRebuild = false
+        createGraph()
     }
     private func installObservers() {
         observers.append(NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
@@ -215,11 +292,12 @@ final class DriftDSP {
     }
     func clear() { pause(); desired = []; updateNowPlaying() }
     func resume() {
-        guard !desired.isEmpty else { return }
         if owner == .studio, let request = didRequestStudioPlayback { request() }
-        else { play(sounds: desired, volumes: volumes, owner: owner, positions: spatialPositions) }
+        else if !desired.isEmpty { play(sounds: desired, volumes: volumes, owner: owner, positions: spatialPositions) }
     }
-    func play(sounds: [DriftSound], volumes: [String: Float], owner: Owner = .listen, positions: [String: StudioPosition] = [:]) {
+    func play(sounds: [DriftSound], volumes: [String: Float], owner: Owner = .listen,
+              positions: [String: StudioPosition] = [:], master: Float? = nil,
+              equalizer: DriftEqualizer? = nil, transition: Bool = false) {
         #if DEBUG
         // Interaction-only UI runs never activate the audio session or engine.
         if ProcessInfo.processInfo.arguments.contains("-ui-testing-silent") { return }
@@ -227,8 +305,14 @@ final class DriftDSP {
         guard !sounds.isEmpty else { return }
         resumeAfterInterruption = false
         let changingOwner = self.owner != owner
-        if changingOwner || (!playing && (!nodes.isEmpty || worker != nil)) { pause(immediate: true) }
-        if graphNeedsRebuild || changingOwner { rebuildGraph() }
+        let wasPlaying = playing
+        let handoff = wasPlaying && (changingOwner || transition)
+        if handoff { retainOutgoingGraph() }
+        else if changingOwner || (!playing && (!nodes.isEmpty || worker != nil)) { pause(immediate: true) }
+        if graphNeedsRebuild || (changingOwner && outgoing == nil) { rebuildGraph() }
+        if let master { self.master = master }
+        if let equalizer { self.equalizer = equalizer }
+        if handoff { finished.removeAll() }
         // Invalidate asynchronous preparation from the previous playback request.
         revision += 1; loading = []
         if !playing { finished.removeAll() }
@@ -238,20 +322,24 @@ final class DriftDSP {
         if nodes.keys.contains(where: { !keep.contains($0) }) { engine.pause() }
         for id in Array(nodes.keys) where !keep.contains(id) { detach(id) }
         errors = errors.filter { keep.contains($0.key) }
-        reconfigureSession()
+        if !wasPlaying || errors["session"] != nil { reconfigureSession() }
         do {
             // Connect new inputs before initializing their converters. Transport
             // boundaries rebuild stopped graphs that retained stale bus state.
             if !nodes.isEmpty && !engine.isRunning { try engine.start() }
             playing = true
-            fadeMaster(to: master)
+            if outgoing == nil { fadeMaster(to: self.master) }
             for sound in sounds { setVolume(sound.id, volumes[sound.id] ?? 0.25) }
             pump(); updateNowPlaying()
-        } catch { errors["session"] = "Audio could not start. Try again."; playing = false }
+        } catch {
+            errors["session"] = "Audio could not start. Try again."
+            pause(immediate: true)
+        }
     }
     func retry(_ id: String) { errors[id] = nil; pump() }
     func pause(immediate: Bool = false) {
         resumeAfterInterruption = false
+        stopOutgoing()
         guard playing || !nodes.isEmpty else { return }
         playing = false; revision += 1; loading = []
         didStop?(); updateNowPlaying()
@@ -411,7 +499,7 @@ final class DriftDSP {
                 self.loading.insert(sound.id)
                 do {
                     if sound.kind == "file" {
-                        let available = self.memoryBudget - self.decodedBytes
+                        let available = self.memoryBudget - self.decodedBytes - (self.outgoing?.bytes ?? 0)
                         let loop = try await Task.detached(priority: .userInitiated) { try Self.prepareFileLoop(sound, budget: available) }.value
                         guard self.playing, ticket == self.revision, self.desired.contains(where: { $0.id == sound.id }) else {
                             self.loading.remove(sound.id); continue
@@ -448,6 +536,7 @@ final class DriftDSP {
                         if !self.engine.isRunning { try self.engine.start() }
                     }
                     self.setVolume(sound.id, self.volumes[sound.id] ?? 0.25)
+                    self.fadeBetweenGraphs()
                     self.didStartVoice?(sound.id)
                 } catch {
                     self.detach(sound.id)
@@ -460,6 +549,10 @@ final class DriftDSP {
                 self.loading.remove(sound.id)
             }
             self.worker = nil
+            if self.nodes.isEmpty && self.outgoing != nil {
+                self.stopOutgoing()
+                self.fadeMaster(to: self.master)
+            }
             if self.playing && self.nodes.isEmpty && !self.desired.isEmpty && self.desired.allSatisfy({ self.errors[$0.id] != nil }) { self.pause() }
             self.updateNowPlaying()
         }
@@ -566,7 +659,10 @@ final class DriftDSP {
     }
     func refreshNowPlaying() { updateNowPlaying() }
     private func updateNowPlaying() {
-        guard !desired.isEmpty else { MPNowPlayingInfoCenter.default().nowPlayingInfo = nil; return }
+        guard !desired.isEmpty || owner == .studio else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
+        }
         let content = nowPlayingContent?()
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: content?.title ?? "Nodus Drift",

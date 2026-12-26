@@ -70,7 +70,7 @@ struct StudioImmersiveView: View {
     @State private var motion = true
     var body: some View {
         ZStack {
-            StudioLandscapeView(scene: studio.scene, sceneTime: studio.time, playing: studio.playing, animateWhenPaused: true, motionEnabled: motion).ignoresSafeArea()
+            StudioLandscapeView(scene: studio.playbackScene, sceneTime: studio.time, playing: studio.playing, animateWhenPaused: true, motionEnabled: motion).ignoresSafeArea()
             LinearGradient(colors: [.black.opacity(0.3), .clear, .black.opacity(0.6)], startPoint: .top, endPoint: .bottom).ignoresSafeArea()
             Color.clear.contentShape(Rectangle()).onTapGesture { controls = true }
             if !controls && !voiceOver {
@@ -85,9 +85,9 @@ struct StudioImmersiveView: View {
                         Button { dismiss() } label: { Image(systemName: "xmark").frame(width: 48, height: 48).background(.black.opacity(0.3), in: Circle()) }.accessibilityLabel("Leave immersive landscape")
                     }
                     Spacer()
-                    Text(studio.scene.name).font(.system(size: 30, design: .serif)).multilineTextAlignment(.center)
-                    if !studio.scene.offscreenVisualSounds.isEmpty {
-                        Text(studio.scene.offscreenVisualSounds).font(.caption).foregroundStyle(DriftTheme.muted).lineLimit(2)
+                    Text(studio.playbackScene.name).font(.system(size: 30, design: .serif)).multilineTextAlignment(.center)
+                    if !studio.playbackScene.offscreenVisualSounds.isEmpty {
+                        Text(studio.playbackScene.offscreenVisualSounds).font(.caption).foregroundStyle(DriftTheme.muted).lineLimit(2)
                     }
                     Button { studio.togglePlayback() } label: { Image(systemName: studio.playing ? "pause.fill" : "play.fill").font(.title2).frame(width: 70, height: 70).background(.ultraThinMaterial, in: Circle()) }.accessibilityLabel(studio.playing ? "Pause scene" : "Play scene")
                     Button(motion ? "Pause visuals" : "Animate visuals") { motion.toggle() }.font(.footnote).padding(.top)

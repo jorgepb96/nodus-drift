@@ -22,8 +22,8 @@ struct DriftNowPlayingContent {
     init(store: DriftStore, studio: StudioStore, artwork: DriftArtwork) {
         self.store = store; self.studio = studio; self.artwork = artwork
         store.audio.nowPlayingContent = { [weak self] in self?.content() }
-        Publishers.Merge3(store.$config.map { _ in () }, studio.$scene.map { _ in () },
-                          store.audio.$owner.map { _ in () })
+        Publishers.Merge4(store.$config.map { _ in () }, studio.$scene.map { _ in () },
+                          store.audio.$owner.map { _ in () }, studio.$preview.map { _ in () })
             .receive(on: RunLoop.main)
             .sink { [weak self] in self?.refresh() }.store(in: &observations)
         studio.$time.throttle(for: .seconds(1), scheduler: RunLoop.main, latest: true)
@@ -36,16 +36,16 @@ struct DriftNowPlayingContent {
 
     private func content() -> DriftNowPlayingContent {
         if store.audio.owner == .studio {
-            return DriftNowPlayingContent(title: studio.scene.name, subtitle: "Nodus Drift · Soundscape Studio",
-                artwork: loadedLandscape == studio.scene.visuals.landscape ? mediaArtwork : nil,
-                duration: studio.scene.repeats ? nil : studio.scene.duration, elapsed: studio.time)
+            return DriftNowPlayingContent(title: studio.playbackScene.name, subtitle: "Nodus Drift · Soundscape Studio",
+                artwork: loadedLandscape == studio.playbackScene.visuals.landscape ? mediaArtwork : nil,
+                duration: studio.playbackScene.repeats ? nil : studio.playbackScene.duration, elapsed: studio.time)
         }
         return DriftNowPlayingContent(title: store.playbackName, subtitle: "Nodus Drift · " + store.summary,
             artwork: loadedLandscape == store.meditationScene.visuals.landscape ? mediaArtwork : nil)
     }
 
     private func refresh() {
-        let landscape = store.audio.owner == .studio ? studio.scene.visuals.landscape : store.meditationScene.visuals.landscape
+        let landscape = store.audio.owner == .studio ? studio.playbackScene.visuals.landscape : store.meditationScene.visuals.landscape
         if loadedLandscape != landscape {
             artworkTask?.cancel(); loadedLandscape = landscape; mediaArtwork = nil
             artworkTask = Task { [weak self] in

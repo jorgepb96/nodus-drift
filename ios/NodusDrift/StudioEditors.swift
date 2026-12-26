@@ -46,8 +46,8 @@ struct StudioLayerEditor: View {
                         } footer: { Text("For thunder, birds and other occasional sounds. Each event has a different wait and starts at a varied point in the recording.") }
                     }
                     Section {
-                        Button("Add keyframe at \(Int(studio.time)) s", systemImage: "diamond") {
-                            let time = floor(studio.time)
+                        Button("Add keyframe at \(Int(studio.editorTime)) s", systemImage: "diamond") {
+                            let time = floor(studio.editorTime)
                             change { value in
                                 guard value.keyframes.count < 64, !value.keyframes.contains(where: { $0.time == time }) else { return }
                                 let evaluated = value.evaluated(at: time, seed: studio.scene.seed)
@@ -102,16 +102,16 @@ struct StudioLayerEditor: View {
             }
         }.tint(DriftTheme.accent)
     }
-    private func change(_ body: (inout StudioLayer) -> Void) {
+    private func change(group: String? = nil, _ body: (inout StudioLayer) -> Void) {
         guard let index = studio.scene.layers.firstIndex(where: { $0.id == layerID }) else { return }
-        body(&studio.scene.layers[index]); studio.changed()
+        body(&studio.scene.layers[index]); studio.changed(group: group)
     }
     private func binding<T>(_ key: WritableKeyPath<StudioLayer, T>, fallback: T) -> Binding<T> {
-        Binding(get: { layer?[keyPath: key] ?? fallback }, set: { value in change { $0[keyPath: key] = value } })
+        Binding(get: { layer?[keyPath: key] ?? fallback }, set: { value in change(group: String(describing: key)) { $0[keyPath: key] = value } })
     }
     private func keyBinding<T>(_ id: UUID, _ key: WritableKeyPath<StudioKeyframe, T>, fallback: T) -> Binding<T> {
         Binding(get: { layer?.keyframes.first { $0.id == id }?[keyPath: key] ?? fallback }, set: { value in
-            change { layer in
+            change(group: "\(id)-\(key)") { layer in
                 guard let index = layer.keyframes.firstIndex(where: { $0.id == id }) else { return }
                 if key == \StudioKeyframe.time, let time = value as? Double, layer.keyframes.contains(where: { $0.id != id && abs($0.time - time) < 0.1 }) { return }
                 layer.keyframes[index][keyPath: key] = value
@@ -138,7 +138,7 @@ struct StudioSpatialEditor: View {
                     VStack { Text("IN FRONT").font(.system(size: 8)).tracking(2); Spacer(); Text("BEHIND").font(.system(size: 8)).tracking(2) }.foregroundStyle(DriftTheme.muted).padding(8)
                     Image(systemName: "headphones").font(.title2).foregroundStyle(DriftTheme.text).accessibilityLabel("You are at the centre")
                     ForEach(studio.scene.layers.filter { $0.spatial && !$0.isMusic }) { layer in
-                        let point = layer.evaluated(at: studio.time, seed: studio.scene.seed).position
+                        let point = layer.evaluated(at: studio.editorTime, seed: studio.scene.seed).position
                         VStack(spacing: 3) {
                             Image(systemName: layer.icon).font(.system(size: 19)).frame(width: 42, height: 42).background(selected == layer.id ? DriftTheme.accent : DriftTheme.panel, in: Circle()).foregroundStyle(selected == layer.id ? DriftTheme.background : DriftTheme.accent)
                             Text(layer.name).font(.system(size: 9)).lineLimit(1).frame(width: 80)
@@ -163,28 +163,28 @@ struct StudioSpatialEditor: View {
                 } else {
                     Toggle("Spatial placement", isOn: Binding(get: { selectedLayer?.spatial ?? false }, set: { value in update(layer.id) { $0.spatial = value } }))
                     Text("Left ↔ right").font(.caption)
-                    Slider(value: Binding(get: { selectedLayer?.evaluated(at: studio.time, seed: studio.scene.seed).position.x ?? 0 }, set: { value in
-                        let p = layer.evaluated(at: studio.time, seed: studio.scene.seed).position; move(layer, to: .init(x: value, z: p.z))
+                    Slider(value: Binding(get: { selectedLayer?.evaluated(at: studio.editorTime, seed: studio.scene.seed).position.x ?? 0 }, set: { value in
+                        let p = layer.evaluated(at: studio.editorTime, seed: studio.scene.seed).position; move(layer, to: .init(x: value, z: p.z))
                     }), in: -20...20).accessibilityLabel("Source left to right")
                     Text("In front ↔ behind").font(.caption)
-                    Slider(value: Binding(get: { selectedLayer?.evaluated(at: studio.time, seed: studio.scene.seed).position.z ?? -3 }, set: { value in
-                        let p = layer.evaluated(at: studio.time, seed: studio.scene.seed).position; move(layer, to: .init(x: p.x, z: value))
+                    Slider(value: Binding(get: { selectedLayer?.evaluated(at: studio.editorTime, seed: studio.scene.seed).position.z ?? -3 }, set: { value in
+                        let p = layer.evaluated(at: studio.editorTime, seed: studio.scene.seed).position; move(layer, to: .init(x: p.x, z: value))
                     }), in: -20...20).accessibilityLabel("Source front to back")
                 }
             }
             Text(studio.audio.spatialRouteDescription).font(.footnote).foregroundStyle(DriftTheme.muted)
         }
     }
-    private func update(_ id: UUID, _ body: (inout StudioLayer) -> Void) {
+    private func update(_ id: UUID, group: String? = nil, _ body: (inout StudioLayer) -> Void) {
         guard let index = studio.scene.layers.firstIndex(where: { $0.id == id }) else { return }
-        body(&studio.scene.layers[index]); studio.changed()
+        body(&studio.scene.layers[index]); studio.changed(group: group)
     }
     private func move(_ layer: StudioLayer, to point: StudioPosition) {
         // Read current state for every drag callback, avoiding accumulated deltas from a stale view.
         guard let current = studio.scene.layers.first(where: { $0.id == layer.id }) else { return }
-        let old = current.evaluated(at: studio.time, seed: studio.scene.seed).position
+        let old = current.evaluated(at: studio.editorTime, seed: studio.scene.seed).position
         let dx = point.x - old.x, dz = point.z - old.z
-        update(layer.id) {
+        update(layer.id, group: "position-\(layer.id)") {
             $0.position = .init(x: max(-20, min(20, $0.position.x + dx)), z: max(-20, min(20, $0.position.z + dz)))
             for index in $0.keyframes.indices {
                 $0.keyframes[index].position.x = max(-20, min(20, $0.keyframes[index].position.x + dx))
